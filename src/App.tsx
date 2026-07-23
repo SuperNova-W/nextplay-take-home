@@ -1,330 +1,558 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { LogIn, LogOut, RefreshCw, Tag, Users, X } from 'lucide-react';
 import { StorageProvider, useWorkspace } from './store/StorageContext';
-import { Header } from './components/Header';
 import { Board } from './components/Board';
+import { Header } from './components/Header';
+import { LabelsModal } from './components/LabelsModal';
 import { TaskDrawer } from './components/TaskDrawer';
 import { TeamModal } from './components/TeamModal';
-import { LabelsModal } from './components/LabelsModal';
-import { Users, Tag, RefreshCw } from 'lucide-react';
+import type { Task } from './types';
+import { toLocalDateKey } from './utils/date';
+
+type TaskWithAssignees = Task & {
+  assigneeIds?: string[];
+  assigneeId?: string | null;
+};
+
+const getAssigneeIds = (task: Task): string[] => {
+  const compatibleTask = task as TaskWithAssignees;
+  if (Array.isArray(compatibleTask.assigneeIds)) {
+    return compatibleTask.assigneeIds;
+  }
+
+  return compatibleTask.assigneeId ? [compatibleTask.assigneeId] : [];
+};
+
+const WorkspaceUnavailableScreen: React.FC = () => {
+  const { error } = useWorkspace();
+
+  return (
+    <main className="auth-screen">
+      <section className="auth-card" aria-labelledby="workspace-unavailable-title">
+        <div className="brand-logo" aria-hidden="true">
+          N
+        </div>
+        <div>
+          <p className="eyebrow">Next Play Games</p>
+          <h1 id="workspace-unavailable-title">Workspace unavailable</h1>
+        </div>
+        <div className="inline-error" role="alert">
+          {error ?? 'The workspace cannot load until Supabase is configured.'}
+        </div>
+        <button
+          type="button"
+          className="btn-primary auth-submit"
+          onClick={() => window.location.reload()}
+        >
+          Retry
+        </button>
+      </section>
+    </main>
+  );
+};
+
+const OptionalAuthDialog: React.FC<{ isOpen: boolean; onClose: () => void }> = ({
+  isOpen,
+  onClose,
+}) => {
+  const { error, clearError, signIn, signUp } = useWorkspace();
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [localError, setLocalError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSignup = mode === 'signup';
+
+  if (!isOpen) return null;
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setIsSubmitting(true);
+    setLocalError('');
+    clearError();
+
+    try {
+      if (isSignup) {
+        await signUp(email, password);
+      } else {
+        await signIn(email, password);
+      }
+      onClose();
+    } catch (cause) {
+      setLocalError(
+        cause instanceof Error
+          ? cause.message
+          : isSignup
+            ? 'Could not create that account.'
+            : 'Could not sign in.',
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
+      <section
+        className="auth-card optional-auth-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="optional-auth-title"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <button
+          type="button"
+          className="modal-close-btn auth-close-button"
+          aria-label="Close account dialog"
+          onClick={onClose}
+        >
+          <X size={18} aria-hidden="true" />
+        </button>
+
+        <div>
+          <p className="eyebrow">Optional account</p>
+          <h1 id="optional-auth-title">{isSignup ? 'Create an account' : 'Sign in'}</h1>
+          <p className="auth-helper">
+            Guest mode works without this. Signing in switches to your account workspace.
+          </p>
+        </div>
+
+        <form className="auth-form" onSubmit={handleSubmit}>
+          <div className="form-group">
+            <label className="form-label" htmlFor="auth-email">
+              Email
+            </label>
+            <input
+              id="auth-email"
+              className="form-input"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              autoComplete="email"
+              required
+            />
+          </div>
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="auth-password">
+              Password
+            </label>
+            <input
+              id="auth-password"
+              className="form-input"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              autoComplete={isSignup ? 'new-password' : 'current-password'}
+              minLength={6}
+              required
+            />
+          </div>
+
+          {(localError || error) && (
+            <div className="inline-error" role="alert">
+              {localError || error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="btn-primary auth-submit"
+            disabled={isSubmitting || !email.trim() || password.length < 6}
+          >
+            {isSubmitting
+              ? isSignup
+                ? 'Creating...'
+                : 'Signing in...'
+              : isSignup
+                ? 'Create account'
+                : 'Sign in'}
+          </button>
+        </form>
+
+        <button
+          type="button"
+          className="auth-mode-button"
+          onClick={() => {
+            clearError();
+            setLocalError('');
+            setMode(isSignup ? 'signin' : 'signup');
+          }}
+        >
+          {isSignup ? 'Already have an account? Sign in' : 'Need an account? Create one'}
+        </button>
+      </section>
+    </div>
+  );
+};
 
 const MainAppContent: React.FC = () => {
+  const workspace = useWorkspace();
   const {
     tasks,
+    members,
+    labels,
     isOfflineSandbox,
+    availability,
+    userEmail,
+    isAnonymousUser,
     loading,
     error,
     addTask,
-    resetSandbox
-  } = useWorkspace();
+    clearError,
+    resetSandbox,
+    signOut,
+  } = workspace;
 
-  // Selected task in detail drawer
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-
-  // Search & Filtering States
   const [search, setSearch] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('all');
   const [assigneeFilter, setAssigneeFilter] = useState('all');
   const [labelFilter, setLabelFilter] = useState('all');
-
-  // Modals Visibility
   const [isTeamModalOpen, setIsTeamModalOpen] = useState(false);
   const [isLabelsModalOpen, setIsLabelsModalOpen] = useState(false);
+  const [isAuthDialogOpen, setIsAuthDialogOpen] = useState(false);
+  const [isCreatingTask, setIsCreatingTask] = useState(false);
+  const [actionMessage, setActionMessage] = useState('');
+  const hasCloudLoadError =
+    availability === 'cloud-unavailable' ||
+    (!isOfflineSandbox &&
+      Boolean(error?.startsWith('Supabase workspace failed to load')));
+  const canCreateTask = availability === 'cloud-ready';
 
-  // Auto-filtering engine (fuzzy matching)
-  const filteredTasks = React.useMemo(() => {
-    return tasks.filter(task => {
-      // 1. Title/Description search
-      const query = search.toLowerCase().trim();
-      const matchesSearch = !query || 
-        task.title.toLowerCase().includes(query) || 
-        (task.description && task.description.toLowerCase().includes(query));
+  const hasActiveFilters =
+    search.trim().length > 0 ||
+    priorityFilter !== 'all' ||
+    assigneeFilter !== 'all' ||
+    labelFilter !== 'all';
 
-      // 2. Priority Filter
-      const matchesPriority = priorityFilter === 'all' || task.priority === priorityFilter;
-
-      // 3. Assignee Filter
-      const matchesAssignee = assigneeFilter === 'all' || 
-        (assigneeFilter === 'unassigned' && !task.assigneeId) || 
-        task.assigneeId === assigneeFilter;
-
-      // 4. Label Filter
-      const matchesLabel = labelFilter === 'all' || 
-        (task.labels && task.labels.includes(labelFilter));
-
-      return matchesSearch && matchesPriority && matchesAssignee && matchesLabel;
-    });
-  }, [tasks, search, priorityFilter, assigneeFilter, labelFilter]);
-
-  // Premium workflow: "+ Create Task" makes a draft and opens it instantly in drawer
-  const handleCreateTask = async () => {
-    const draftTitle = 'New Task Draft';
-    const draftDesc = 'Details...';
-    
-    // We search the existing task list to see if we can find the new task ID
-    // Since we want to open it, let's capture the state pre-addition or add it
-    // Wait, let's create a temporary unique identifier or let addTask return it or let us select the first task in list!
-    // Since our provider adds to the front of the list, we can just grab the top task after addition!
-    await addTask(draftTitle, draftDesc, 'normal', '', null, []);
-  };
-
-  // Safe fetch for newly prepended draft task
-  React.useEffect(() => {
-    // If a new draft task was prepended, select it
-    const latestTask = tasks[0];
-    if (latestTask && latestTask.title === 'New Task Draft' && latestTask.description === 'Details...') {
-      setActiveTaskId(latestTask.id);
-      // Clean up draft content slightly on select
-      updateTaskDraftSilently(latestTask.id);
+  useEffect(() => {
+    if (
+      assigneeFilter !== 'all' &&
+      assigneeFilter !== 'unassigned' &&
+      !members.some((member) => member.id === assigneeFilter)
+    ) {
+      setAssigneeFilter('all');
     }
-  }, [tasks.length]);
+  }, [assigneeFilter, members]);
 
-  const { updateTask } = useWorkspace();
-  const updateTaskDraftSilently = async (id: string) => {
-    await updateTask(id, { title: 'Untitled Task', description: '' });
-  };
+  useEffect(() => {
+    if (
+      labelFilter !== 'all' &&
+      !labels.some((label) => label.id === labelFilter)
+    ) {
+      setLabelFilter('all');
+    }
+  }, [labelFilter, labels]);
 
-  // Sidebar stats computing
-  const sidebarMetrics = React.useMemo(() => {
-    const total = tasks.length;
-    const completed = tasks.filter(t => t.status === 'done').length;
-    const active = total - completed;
-    
-    const todayStr = new Date().toISOString().split('T')[0];
-    const overdue = tasks.filter(t => 
-      t.status !== 'done' && 
-      t.dueDate && 
-      t.dueDate < todayStr
+  const filteredTasks = useMemo(() => {
+    const query = search.toLocaleLowerCase().trim();
+
+    return tasks.filter((task) => {
+      const matchesSearch =
+        !query ||
+        task.title.toLocaleLowerCase().includes(query) ||
+        task.description?.toLocaleLowerCase().includes(query);
+      const matchesPriority =
+        priorityFilter === 'all' || task.priority === priorityFilter;
+      const assigneeIds = getAssigneeIds(task);
+      const matchesAssignee =
+        assigneeFilter === 'all' ||
+        (assigneeFilter === 'unassigned' && assigneeIds.length === 0) ||
+        assigneeIds.includes(assigneeFilter);
+      const matchesLabel =
+        labelFilter === 'all' || (task.labels ?? []).includes(labelFilter);
+
+      return Boolean(
+        matchesSearch &&
+          matchesPriority &&
+          matchesAssignee &&
+          matchesLabel,
+      );
+    });
+  }, [assigneeFilter, labelFilter, priorityFilter, search, tasks]);
+
+  const sidebarMetrics = useMemo(() => {
+    const completed = tasks.filter((task) => task.status === 'done').length;
+    const today = toLocalDateKey();
+    const overdue = tasks.filter(
+      (task) =>
+        task.status !== 'done' && Boolean(task.dueDate && task.dueDate < today),
     ).length;
 
-    return { total, completed, active, overdue };
+    return {
+      total: tasks.length,
+      completed,
+      active: tasks.length - completed,
+      overdue,
+    };
   }, [tasks]);
+
+  const clearFilters = () => {
+    setSearch('');
+    setPriorityFilter('all');
+    setAssigneeFilter('all');
+    setLabelFilter('all');
+  };
+
+  const handleCreateTask = async () => {
+    if (isCreatingTask || !canCreateTask) return;
+
+    setIsCreatingTask(true);
+    setActionMessage('');
+
+    try {
+      const createdTask = await addTask(
+        'Untitled task',
+        '',
+        'normal',
+        '',
+        null,
+        [],
+      );
+
+      setActiveTaskId(createdTask.id);
+      setActionMessage('Task created. Add the details in the open panel.');
+    } catch {
+      setActionMessage('The task could not be created. Please try again.');
+    } finally {
+      setIsCreatingTask(false);
+    }
+  };
 
   if (loading) {
     return (
-      <div style={{
-        height: '100vh',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        backgroundColor: '#090a0c',
-        color: '#f3f4f6',
-        gap: '16px'
-      }}>
-        <div style={{
-          width: '32px',
-          height: '32px',
-          border: '3px solid var(--brand-primary-hover)',
-          borderTopColor: 'transparent',
-          borderRadius: '50%',
-          animation: 'spin 1s linear infinite'
-        }} />
-        <span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
-          Syncing workspace tables...
-        </span>
-        <style>{`
-          @keyframes spin { to { transform: rotate(360deg); } }
-        `}</style>
-      </div>
+      <main className="loading-screen" aria-busy="true">
+        <span className="loading-spinner" aria-hidden="true" />
+        <div>
+          <h1>Opening your guest workspace</h1>
+          <p role="status">Creating or restoring your anonymous Supabase session…</p>
+        </div>
+      </main>
     );
   }
 
+  if (availability === 'cloud-unavailable') {
+    return <WorkspaceUnavailableScreen />;
+  }
+
   return (
-    <div className="app-container">
-      
-      {/* 1. Global Navigation Sidebar */}
-      <aside className="app-sidebar">
-        
-        {/* Brand Banner */}
-        <div className="brand-section">
-          <div className="brand-logo">N</div>
-          <div>
-            <h1>Playboard</h1>
-            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 600 }}>
-              Next Play Games
-            </span>
-          </div>
-        </div>
+    <>
+      <a className="skip-link" href="#board">
+        Skip to task board
+      </a>
 
-        {/* Workspace Summary Stats card */}
-        <div className="sidebar-stats">
-          <h3>Workspace Stats</h3>
-          <div className="stat-row">
-            <span style={{ color: 'var(--text-secondary)' }}>All tasks</span>
-            <span className="val">{sidebarMetrics.total}</span>
-          </div>
-          <div className="stat-row">
-            <span style={{ color: 'var(--text-secondary)' }}>In progress</span>
-            <span className="val">{sidebarMetrics.active}</span>
-          </div>
-          <div className="stat-row">
-            <span style={{ color: 'var(--text-secondary)' }}>Completed</span>
-            <span className="val">{sidebarMetrics.completed}</span>
-          </div>
-          <div className="stat-row">
-            <span style={{ color: 'var(--text-secondary)' }}>Overdue</span>
-            <span className="val" style={{ color: sidebarMetrics.overdue > 0 ? 'var(--priority-high)' : 'inherit' }}>
-              {sidebarMetrics.overdue}
-            </span>
-          </div>
-        </div>
-
-        {/* Global Action Modals selectors */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '24px' }}>
-          <button
-            onClick={() => setIsTeamModalOpen(true)}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              padding: '10px 12px',
-              background: 'var(--bg-deep)',
-              border: '1px solid var(--border-dim)',
-              borderRadius: 'var(--border-radius-md)',
-              fontSize: '0.85rem',
-              fontWeight: 500,
-              color: 'var(--text-secondary)',
-              textAlign: 'left'
-            }}
-          >
-            <Users size={14} />
-            <span>Manage Team...</span>
-          </button>
-
-          <button
-            onClick={() => setIsLabelsModalOpen(true)}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              padding: '10px 12px',
-              background: 'var(--bg-deep)',
-              border: '1px solid var(--border-dim)',
-              borderRadius: 'var(--border-radius-md)',
-              fontSize: '0.85rem',
-              fontWeight: 500,
-              color: 'var(--text-secondary)',
-              textAlign: 'left'
-            }}
-          >
-            <Tag size={14} />
-            <span>Custom Labels...</span>
-          </button>
-        </div>
-
-        {/* Real-time sync status section */}
-        <div style={{ marginTop: 'auto', borderTop: '1px solid var(--border-dim)', paddingTop: '20px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-            <span
-              style={{
-                width: '8px',
-                height: '8px',
-                borderRadius: '50%',
-                backgroundColor: isOfflineSandbox ? '#f59e0b' : '#10b981',
-                boxShadow: `0 0 8px ${isOfflineSandbox ? '#f59e0b' : '#10b981'}`
-              }}
-            />
-            <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-              {isOfflineSandbox ? 'Sandbox Mode' : 'Cloud Sync Active'}
-            </span>
-          </div>
-          
-          <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: '1.4', marginBottom: '12px' }}>
-            {isOfflineSandbox 
-              ? 'Running locally in localStorage sandbox. Create tasks and move them immediately.'
-              : 'Synced with Supabase database. Guest RLS policies enabled.'}
-          </p>
-
-          {isOfflineSandbox && (
-            <button
-              onClick={() => {
-                if (window.confirm('Reset local sandbox back to original demo tasks? This deletes all your local modifications.')) {
-                  resetSandbox();
-                }
-              }}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                fontSize: '0.75rem',
-                color: 'var(--brand-primary)',
-                fontWeight: 600,
-                background: 'none'
-              }}
-            >
-              <RefreshCw size={12} />
-              Reset Local Sandbox
-            </button>
-          )}
-        </div>
-
-      </aside>
-
-      {/* 2. Main Workspace Board Area */}
-      <main className="workspace-container">
-        
-        {/* Banner highlighting Offline sandbox mode if active */}
-        {isOfflineSandbox && (
-          <div className="sandbox-banner">
+      <div className="app-container">
+        <aside className="app-sidebar" aria-label="Workspace navigation">
+          <div className="brand-section">
+            <div className="brand-logo" aria-hidden="true">
+              N
+            </div>
             <div>
-              <span className="glowing-dot" />
-              <span>
-                <strong>Demo Sandbox Active:</strong> Tasks are saved locally. Connect your Supabase instance by setting credentials in <code>.env</code>.
-              </span>
+              <h1>Playboard</h1>
+              <p className="brand-subtitle">Next Play Games</p>
             </div>
           </div>
-        )}
 
-        <Header
-          search={search}
-          setSearch={setSearch}
-          priorityFilter={priorityFilter}
-          setPriorityFilter={setPriorityFilter}
-          assigneeFilter={assigneeFilter}
-          setAssigneeFilter={setAssigneeFilter}
-          labelFilter={labelFilter}
-          setLabelFilter={setLabelFilter}
-          onCreateTask={handleCreateTask}
-        />
+          <section className="sidebar-stats" aria-labelledby="workspace-stats">
+            <h2 id="workspace-stats">Workspace pulse</h2>
+            <dl>
+              <div className="stat-row">
+                <dt>All tasks</dt>
+                <dd>{sidebarMetrics.total}</dd>
+              </div>
+              <div className="stat-row">
+                <dt>Active</dt>
+                <dd>{sidebarMetrics.active}</dd>
+              </div>
+              <div className="stat-row">
+                <dt>Completed</dt>
+                <dd>{sidebarMetrics.completed}</dd>
+              </div>
+              <div className="stat-row">
+                <dt>Overdue</dt>
+                <dd className={sidebarMetrics.overdue > 0 ? 'is-overdue' : ''}>
+                  {sidebarMetrics.overdue}
+                </dd>
+              </div>
+            </dl>
+          </section>
 
-        {error && (
-          <div style={{
-            background: 'rgba(239, 68, 68, 0.1)',
-            borderBottom: '1px solid rgba(239, 68, 68, 0.2)',
-            padding: '8px 32px',
-            color: 'var(--priority-high)',
-            fontSize: '0.8rem',
-            fontWeight: 500
-          }}>
-            {error}
+          <nav className="sidebar-actions" aria-label="Workspace settings">
+            <button type="button" onClick={() => setIsTeamModalOpen(true)}>
+              <Users size={18} aria-hidden="true" />
+              Manage team
+            </button>
+            <button type="button" onClick={() => setIsLabelsModalOpen(true)}>
+              <Tag size={18} aria-hidden="true" />
+              Manage labels
+            </button>
+          </nav>
+
+          <section className="sync-panel" aria-label="Workspace sync status">
+            <div className="sync-status">
+              <span
+                className={`sync-dot ${
+                  hasCloudLoadError
+                    ? 'is-error'
+                    : isOfflineSandbox
+                      ? 'is-sandbox'
+                      : ''
+                }`}
+                aria-hidden="true"
+              />
+              <strong>
+                {hasCloudLoadError
+                  ? 'Cloud sync unavailable'
+                  : isOfflineSandbox
+                    ? 'Local sandbox'
+                    : isAnonymousUser
+                      ? 'Guest workspace'
+                      : 'Signed in'}
+              </strong>
+            </div>
+            <p>
+              {hasCloudLoadError
+                ? 'Retry after checking the Supabase project settings.'
+                : isOfflineSandbox
+                  ? 'Changes stay in this browser so you can explore safely.'
+                  : isAnonymousUser
+                    ? 'You are using an anonymous Supabase session. Sign in only if you want an account workspace.'
+                    : `Signed in as ${userEmail ?? 'your account'}.`}
+            </p>
+            {isOfflineSandbox && (
+              <button
+                type="button"
+                className="reset-sandbox-button"
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      'Reset the local sandbox to the original demo tasks? Your local changes will be removed.',
+                    )
+                  ) {
+                    try {
+                      resetSandbox();
+                    } catch {
+                      // StorageContext exposes the actionable storage error in the banner.
+                    }
+                  }
+                }}
+              >
+                <RefreshCw size={16} aria-hidden="true" />
+                Reset demo
+              </button>
+            )}
+            {!isOfflineSandbox && isAnonymousUser && (
+              <button
+                type="button"
+                className="reset-sandbox-button"
+                onClick={() => setIsAuthDialogOpen(true)}
+              >
+                <LogIn size={16} aria-hidden="true" />
+                Sign in
+              </button>
+            )}
+            {!isOfflineSandbox && !isAnonymousUser && (
+              <button
+                type="button"
+                className="reset-sandbox-button"
+                onClick={() => {
+                  void signOut();
+                }}
+              >
+                <LogOut size={16} aria-hidden="true" />
+                Sign out
+              </button>
+            )}
+          </section>
+        </aside>
+
+        <main className="workspace-container">
+          {isOfflineSandbox && (
+            <div className="sandbox-banner" role="status">
+              <span className="glowing-dot" aria-hidden="true" />
+              <span>
+                <strong>Demo mode:</strong> changes are saved in this browser.
+              </span>
+            </div>
+          )}
+
+          <Header
+            search={search}
+            setSearch={setSearch}
+            priorityFilter={priorityFilter}
+            setPriorityFilter={setPriorityFilter}
+            assigneeFilter={assigneeFilter}
+            setAssigneeFilter={setAssigneeFilter}
+            labelFilter={labelFilter}
+            setLabelFilter={setLabelFilter}
+            onCreateTask={handleCreateTask}
+            isCreatingTask={isCreatingTask}
+            canCreateTask={canCreateTask}
+            hasActiveFilters={hasActiveFilters}
+            onClearFilters={clearFilters}
+            onOpenTeam={() => setIsTeamModalOpen(true)}
+            onOpenLabels={() => setIsLabelsModalOpen(true)}
+          />
+
+          <div className="app-announcements" aria-live="polite" aria-atomic="true">
+            {actionMessage}
           </div>
-        )}
 
-        <Board
-          tasks={filteredTasks}
-          onSelectCard={setActiveTaskId}
-        />
+          {error && (
+            <div className="error-banner" role="alert">
+              <div>
+                <strong>We hit a sync issue.</strong>
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={
+                  hasCloudLoadError
+                    ? () => window.location.reload()
+                    : clearError
+                }
+                aria-label={
+                  hasCloudLoadError ? 'Retry cloud sync' : 'Dismiss sync error'
+                }
+              >
+                {hasCloudLoadError ? (
+                  <RefreshCw size={18} aria-hidden="true" />
+                ) : (
+                  <X size={18} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          )}
 
-        {/* Drawer detail panel slides open if card selected */}
-        <TaskDrawer
-          taskId={activeTaskId}
-          onClose={() => setActiveTaskId(null)}
-        />
+          <Board
+            tasks={filteredTasks}
+            onSelectCard={setActiveTaskId}
+            isFiltered={hasActiveFilters}
+            onClearFilters={clearFilters}
+            onCreateTask={handleCreateTask}
+            canCreateTask={canCreateTask}
+          />
 
-        {/* Sidebar trigger modals */}
-        <TeamModal
-          isOpen={isTeamModalOpen}
-          onClose={() => setIsTeamModalOpen(false)}
-        />
-
-        <LabelsModal
-          isOpen={isLabelsModalOpen}
-          onClose={() => setIsLabelsModalOpen(false)}
-        />
-
-      </main>
-
-    </div>
+          <TaskDrawer
+            taskId={activeTaskId}
+            onClose={() => setActiveTaskId(null)}
+          />
+          <TeamModal
+            isOpen={isTeamModalOpen}
+            onClose={() => setIsTeamModalOpen(false)}
+          />
+          <LabelsModal
+            isOpen={isLabelsModalOpen}
+            onClose={() => setIsLabelsModalOpen(false)}
+          />
+          <OptionalAuthDialog
+            isOpen={isAuthDialogOpen}
+            onClose={() => setIsAuthDialogOpen(false)}
+          />
+        </main>
+      </div>
+    </>
   );
 };
 

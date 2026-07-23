@@ -1,17 +1,33 @@
 import React from 'react';
-import { Search, Plus, CheckCircle2, AlertCircle, PlayCircle, BarChart2 } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  Tag,
+  Users,
+  X,
+} from 'lucide-react';
 import { useWorkspace } from '../store/StorageContext';
+import { toLocalDateKey } from '../utils/date';
 
 interface HeaderProps {
   search: string;
-  setSearch: (s: string) => void;
+  setSearch: (value: string) => void;
   priorityFilter: string;
-  setPriorityFilter: (p: string) => void;
+  setPriorityFilter: (value: string) => void;
   assigneeFilter: string;
-  setAssigneeFilter: (a: string) => void;
+  setAssigneeFilter: (value: string) => void;
   labelFilter: string;
-  setLabelFilter: (l: string) => void;
-  onCreateTask: () => void;
+  setLabelFilter: (value: string) => void;
+  onCreateTask: () => void | Promise<void>;
+  isCreatingTask: boolean;
+  canCreateTask: boolean;
+  hasActiveFilters: boolean;
+  onClearFilters: () => void;
+  onOpenTeam: () => void;
+  onOpenLabels: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -24,107 +40,150 @@ export const Header: React.FC<HeaderProps> = ({
   labelFilter,
   setLabelFilter,
   onCreateTask,
+  isCreatingTask,
+  canCreateTask,
+  hasActiveFilters,
+  onClearFilters,
+  onOpenTeam,
+  onOpenLabels,
 }) => {
   const { tasks, members, labels } = useWorkspace();
 
-  // Compute live board stats for display
   const stats = React.useMemo(() => {
-    const total = tasks.length;
-    const inProgress = tasks.filter(t => t.status === 'in_progress').length;
-    const completed = tasks.filter(t => t.status === 'done').length;
-    
-    const todayStr = new Date().toISOString().split('T')[0];
-    const overdue = tasks.filter(t => 
-      t.status !== 'done' && 
-      t.dueDate && 
-      t.dueDate < todayStr
+    const inProgress = tasks.filter(
+      (task) => task.status === 'in_progress',
+    ).length;
+    const completed = tasks.filter((task) => task.status === 'done').length;
+    const today = toLocalDateKey();
+    const overdue = tasks.filter(
+      (task) =>
+        task.status !== 'done' && Boolean(task.dueDate && task.dueDate < today),
     ).length;
 
-    return { total, inProgress, completed, overdue };
+    return { total: tasks.length, inProgress, completed, overdue };
   }, [tasks]);
 
   return (
     <header className="workspace-header">
-      {/* 1. Live Stats Display on the Left */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-secondary)' }}>
-          <BarChart2 size={16} />
-          <span style={{ fontSize: '0.85rem', fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
-            Metrics
-          </span>
+      <div className="workspace-heading-row">
+        <div>
+          <p className="eyebrow">Production workspace</p>
+          <h2>Game development board</h2>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', fontSize: '0.85rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span style={{ color: 'var(--text-muted)' }}>Total:</span>
-            <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{stats.total}</span>
+
+        <div className="mobile-management-actions">
+          <button type="button" onClick={onOpenTeam} aria-label="Manage team">
+            <Users size={19} aria-hidden="true" />
+          </button>
+          <button type="button" onClick={onOpenLabels} aria-label="Manage labels">
+            <Tag size={19} aria-hidden="true" />
+          </button>
+        </div>
+
+        <dl className="header-metrics" aria-label="Board metrics">
+          <div>
+            <dt>Total</dt>
+            <dd>{stats.total}</dd>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <PlayCircle size={14} style={{ color: 'var(--status-progress)' }} />
-            <span style={{ color: 'var(--text-muted)' }}>Active:</span>
-            <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{stats.inProgress}</span>
+          <div>
+            <dt>In progress</dt>
+            <dd>{stats.inProgress}</dd>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <CheckCircle2 size={14} style={{ color: 'var(--status-done)' }} />
-            <span style={{ color: 'var(--text-muted)' }}>Done:</span>
-            <span style={{ fontWeight: 700, color: 'var(--text-primary)' }}>{stats.completed}</span>
+          <div>
+            <dt>
+              <CheckCircle2 size={15} aria-hidden="true" />
+              Done
+            </dt>
+            <dd>{stats.completed}</dd>
           </div>
           {stats.overdue > 0 && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 8px', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.15)' }}>
-              <AlertCircle size={12} style={{ color: 'var(--priority-high)' }} />
-              <span style={{ color: 'var(--priority-high)', fontWeight: 600, fontSize: '0.75rem' }}>{stats.overdue} Overdue</span>
+            <div className="metric-overdue">
+              <dt>
+                <AlertCircle size={15} aria-hidden="true" />
+                Overdue
+              </dt>
+              <dd>{stats.overdue}</dd>
             </div>
           )}
-        </div>
+        </dl>
       </div>
 
-      {/* 2. Custom Filters & Action Center on the Right */}
-      <div className="search-filter-controls">
+      <div className="search-filter-controls" aria-label="Search and filters">
         <div className="search-box">
-          <Search size={16} className="search-icon" />
+          <Search size={18} className="search-icon" aria-hidden="true" />
+          <label className="sr-only" htmlFor="task-search">
+            Search tasks
+          </label>
           <input
-            type="text"
-            placeholder="Search tasks..."
+            id="task-search"
+            type="search"
+            placeholder="Search tasks"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(event) => setSearch(event.target.value)}
           />
+          {search && (
+            <button
+              type="button"
+              className="clear-search-button"
+              onClick={() => setSearch('')}
+              aria-label="Clear task search"
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         <div className="filter-selects">
-          {/* Priority Filter */}
+          <SlidersHorizontal
+            className="filter-icon"
+            size={17}
+            aria-hidden="true"
+          />
+
+          <label className="sr-only" htmlFor="priority-filter">
+            Filter by priority
+          </label>
           <select
+            id="priority-filter"
             className="filter-dropdown"
             value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
+            onChange={(event) => setPriorityFilter(event.target.value)}
           >
-            <option value="all">Any Priority</option>
-            <option value="low">Low Priority</option>
-            <option value="normal">Normal Priority</option>
-            <option value="high">High Priority</option>
+            <option value="all">All priorities</option>
+            <option value="low">Low priority</option>
+            <option value="normal">Normal priority</option>
+            <option value="high">High priority</option>
           </select>
 
-          {/* Assignee Filter */}
+          <label className="sr-only" htmlFor="assignee-filter">
+            Filter by assignee
+          </label>
           <select
+            id="assignee-filter"
             className="filter-dropdown"
             value={assigneeFilter}
-            onChange={(e) => setAssigneeFilter(e.target.value)}
+            onChange={(event) => setAssigneeFilter(event.target.value)}
           >
-            <option value="all">Any Assignee</option>
+            <option value="all">All assignees</option>
             <option value="unassigned">Unassigned</option>
-            {members.map(member => (
+            {members.map((member) => (
               <option key={member.id} value={member.id}>
                 {member.name}
               </option>
             ))}
           </select>
 
-          {/* Label Filter */}
+          <label className="sr-only" htmlFor="label-filter">
+            Filter by label
+          </label>
           <select
+            id="label-filter"
             className="filter-dropdown"
             value={labelFilter}
-            onChange={(e) => setLabelFilter(e.target.value)}
+            onChange={(event) => setLabelFilter(event.target.value)}
           >
-            <option value="all">Any Tag</option>
-            {labels.map(label => (
+            <option value="all">All labels</option>
+            {labels.map((label) => (
               <option key={label.id} value={label.id}>
                 {label.name}
               </option>
@@ -132,9 +191,24 @@ export const Header: React.FC<HeaderProps> = ({
           </select>
         </div>
 
-        <button className="create-task-btn" onClick={onCreateTask}>
-          <Plus size={16} strokeWidth={2.5} />
-          Create Task
+        {hasActiveFilters && (
+          <button
+            type="button"
+            className="clear-filters-button"
+            onClick={onClearFilters}
+          >
+            Clear filters
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="create-task-btn"
+          onClick={onCreateTask}
+          disabled={isCreatingTask || !canCreateTask}
+        >
+          <Plus size={18} strokeWidth={2.5} aria-hidden="true" />
+          {isCreatingTask ? 'Creating…' : 'Create task'}
         </button>
       </div>
     </header>

@@ -1,57 +1,462 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Task, TeamMember, TaskLabel, TaskComment, TaskActivity, TaskStatus } from '../types';
-import { initialMembers, initialLabels, initialTasks } from './mockData';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type {
+  Task,
+  TaskActivity,
+  TaskComment,
+  EditableTaskUpdates,
+  TaskLabel,
+  TaskStatus,
+  TeamMember,
+} from '../types';
+import { initialLabels, initialMembers, initialTasks } from './mockData';
+import {
+  mapActivityRow,
+  mapCommentRow,
+  mapLabelRow,
+  mapMemberRow,
+  mapTaskRow,
+  normalizeAssigneeIds,
+  uniqueIds,
+  type ActivityRow,
+  type CommentRow,
+  type LabelRow,
+  type MemberRow,
+  type TaskAssigneeRow,
+  type TaskLabelRow,
+  type TaskRow,
+} from './mappers';
 
-// Expose a clean, logical database API to our components.
-interface WorkspaceStorage {
+type MemberUpdates = Partial<Pick<TeamMember, 'name' | 'avatarColor'>>;
+type LabelUpdates = Partial<Pick<TaskLabel, 'name' | 'color'>>;
+export type WorkspaceAvailability =
+  | 'loading'
+  | 'sandbox-ready'
+  | 'cloud-ready'
+  | 'cloud-unavailable';
+
+export interface WorkspaceStorage {
   tasks: Task[];
   members: TeamMember[];
   labels: TaskLabel[];
   comments: TaskComment[];
   activities: TaskActivity[];
   isOfflineSandbox: boolean;
+  availability: WorkspaceAvailability;
+  userEmail: string | null;
+  isAnonymousUser: boolean;
   loading: boolean;
   error: string | null;
-  
-  // Tasks
-  addTask: (title: string, description?: string, priority?: Task['priority'], dueDate?: string, assigneeId?: string | null, labels?: string[]) => Promise<void>;
-  updateTask: (taskId: string, updates: Partial<Task>) => Promise<void>;
+
+  addTask: (
+    title: string,
+    description?: string,
+    priority?: Task['priority'],
+    dueDate?: string,
+    assigneeIds?: string | string[] | null,
+    labelIds?: string[],
+  ) => Promise<Task>;
+  updateTask: (taskId: string, updates: EditableTaskUpdates) => Promise<void>;
   deleteTask: (taskId: string) => Promise<void>;
   moveTask: (taskId: string, destinationStatus: TaskStatus) => Promise<void>;
 
-  // Members
-  addMember: (name: string, avatarColor: string) => Promise<void>;
+  addMember: (name: string, avatarColor: string) => Promise<TeamMember>;
+  updateMember: (memberId: string, updates: MemberUpdates) => Promise<void>;
+  deleteMember: (memberId: string) => Promise<void>;
 
-  // Labels
-  addLabel: (name: string, color: string) => Promise<void>;
+  addLabel: (name: string, color: string) => Promise<TaskLabel>;
+  updateLabel: (labelId: string, updates: LabelUpdates) => Promise<void>;
+  deleteLabel: (labelId: string) => Promise<void>;
 
-  // Discussion & History
-  addComment: (taskId: string, memberId: string | null, content: string) => Promise<void>;
+  addComment: (taskId: string, memberId: string | null, content: string) => Promise<TaskComment>;
   getCommentsForTask: (taskId: string) => TaskComment[];
   getActivitiesForTask: (taskId: string) => TaskActivity[];
-  
-  // Quick reset to clean sandbox for testing
+
+  clearError: () => void;
+  signIn: (email: string, password: string) => Promise<void>;
+  signUp: (email: string, password: string) => Promise<void>;
+  signOut: () => Promise<void>;
   resetSandbox: () => void;
 }
 
-const StorageContext = createContext<WorkspaceStorage | undefined>(undefined);
+interface LocalSnapshot {
+  tasks: Task[];
+  members: TeamMember[];
+  labels: TaskLabel[];
+  comments: TaskComment[];
+  activities: TaskActivity[];
+}
 
-// Try to grab environment variables safely.
-const SB_URL = import.meta.env.VITE_SUPABASE_URL;
-const SB_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+type PersistedLocalSnapshotV1 = LocalSnapshot & {
+  version: typeof LOCAL_SNAPSHOT_VERSION;
+};
 
-// Check if credentials are set and not placeholder values
-const hasValidCredentials = SB_URL && SB_KEY && SB_URL !== 'YOUR_SUPABASE_URL' && SB_KEY !== 'YOUR_SUPABASE_ANON_KEY';
+interface ActivityDraft {
+  actionType: TaskActivity['actionType'];
+  details: string;
+}
 
-let supabaseClient: SupabaseClient | null = null;
-if (hasValidCredentials) {
-  try {
-    supabaseClient = createClient(SB_URL, SB_KEY);
-  } catch (err) {
-    console.warn('Failed to initialize Supabase client:', err);
+const LOCAL_SNAPSHOT_KEY = 'np_workspace_snapshot';
+const LOCAL_SNAPSHOT_VERSION = 1;
+const LEGACY_LOCAL_KEYS = {
+  tasks: 'np_tasks',
+  members: 'np_members',
+  labels: 'np_labels',
+  comments: 'np_comments',
+  activities: 'np_activities',
+} as const;
+
+const TASK_STATUSES: TaskStatus[] = ['todo', 'in_progress', 'in_review', 'done'];
+const TASK_PRIORITIES: Task['priority'][] = ['low', 'normal', 'high'];
+const MAX_TASK_TITLE_LENGTH = 200;
+const MAX_TASK_DESCRIPTION_LENGTH = 10_000;
+const MAX_MEMBER_NAME_LENGTH = 80;
+const MAX_LABEL_NAME_LENGTH = 60;
+const MAX_COMMENT_LENGTH = 5_000;
+const MAX_ACTIVITY_DETAILS_LENGTH = 900;
+const ACTIVITY_REFRESH_WARNING_PREFIX = 'Activity history may be out of date:';
+const HEX_COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null;
+
+const isString = (value: unknown): value is string => typeof value === 'string';
+
+function capActivityDetails(details: string): string {
+  const characters = Array.from(details);
+  if (characters.length <= MAX_ACTIVITY_DETAILS_LENGTH) return details;
+  return `${characters.slice(0, MAX_ACTIVITY_DETAILS_LENGTH - 1).join('')}...`;
+}
+
+function assertColor(value: string, fieldName: string): void {
+  if (!HEX_COLOR_PATTERN.test(value)) {
+    throw new Error(`${fieldName} must be a six-digit hex color`);
   }
 }
+
+function hasName(
+  collection: readonly { id: string; name: string }[],
+  name: string,
+  exceptId?: string,
+): boolean {
+  return collection.some(
+    (item) =>
+      item.id !== exceptId &&
+      item.name.localeCompare(name, undefined, { sensitivity: 'accent' }) === 0,
+  );
+}
+
+function makeLocalId(prefix: string): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return uuid ? `${prefix}-${uuid}` : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function normalizeStoredTask(value: unknown): Task | null {
+  if (
+    !isRecord(value) ||
+    !isString(value.id) ||
+    !isString(value.title) ||
+    !isString(value.status) ||
+    !TASK_STATUSES.includes(value.status as TaskStatus) ||
+    !isString(value.priority) ||
+    !TASK_PRIORITIES.includes(value.priority as Task['priority']) ||
+    !isString(value.createdAt)
+  ) {
+    return null;
+  }
+
+  const assigneeIds = Array.isArray(value.assigneeIds)
+    ? uniqueIds(value.assigneeIds.filter(isString))
+    : isString(value.assigneeId)
+      ? [value.assigneeId]
+      : [];
+
+  return {
+    id: value.id,
+    title: value.title,
+    description: isString(value.description) ? value.description : '',
+    status: value.status as TaskStatus,
+    priority: value.priority as Task['priority'],
+    dueDate: isString(value.dueDate) && value.dueDate ? value.dueDate : undefined,
+    assigneeIds,
+    assigneeId: assigneeIds[0] ?? null,
+    labels: Array.isArray(value.labels) ? uniqueIds(value.labels.filter(isString)) : [],
+    userId: isString(value.userId) ? value.userId : 'sandbox-user-default',
+    createdAt: value.createdAt,
+  };
+}
+
+function normalizeStoredMember(value: unknown): TeamMember | null {
+  if (!isRecord(value) || !isString(value.id) || !isString(value.name) || !isString(value.avatarColor)) {
+    return null;
+  }
+  return {
+    id: value.id,
+    name: value.name,
+    avatarColor: value.avatarColor,
+    userId: isString(value.userId) ? value.userId : 'sandbox-user-default',
+    createdAt: isString(value.createdAt) ? value.createdAt : undefined,
+  };
+}
+
+function normalizeStoredLabel(value: unknown): TaskLabel | null {
+  if (!isRecord(value) || !isString(value.id) || !isString(value.name) || !isString(value.color)) {
+    return null;
+  }
+  return {
+    id: value.id,
+    name: value.name,
+    color: value.color,
+    userId: isString(value.userId) ? value.userId : 'sandbox-user-default',
+    createdAt: isString(value.createdAt) ? value.createdAt : undefined,
+  };
+}
+
+function initialLocalSnapshot(): LocalSnapshot {
+  return {
+    tasks: initialTasks.map((task) => normalizeStoredTask(task)).filter((task): task is Task => task !== null),
+    members: initialMembers
+      .map((member) => normalizeStoredMember(member))
+      .filter((member): member is TeamMember => member !== null),
+    labels: initialLabels
+      .map((label) => normalizeStoredLabel(label))
+      .filter((label): label is TaskLabel => label !== null),
+    comments: [],
+    activities: [],
+  };
+}
+
+function persistLocalSnapshot(snapshot: LocalSnapshot): void {
+  const payload: PersistedLocalSnapshotV1 = {
+    version: LOCAL_SNAPSHOT_VERSION,
+    ...snapshot,
+  };
+  localStorage.setItem(LOCAL_SNAPSHOT_KEY, JSON.stringify(payload));
+  Object.values(LEGACY_LOCAL_KEYS).forEach((key) => localStorage.removeItem(key));
+}
+
+function cleanCredential(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.trim();
+  if (
+    !cleaned ||
+    /^YOUR_SUPABASE_/i.test(cleaned) ||
+    /^https?:\/\/your-project-ref\.supabase\.co\/?$/i.test(cleaned) ||
+    /^sb_publishable_your_public_key$/i.test(cleaned)
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+const SUPABASE_URL = cleanCredential(import.meta.env.VITE_SUPABASE_URL);
+const SUPABASE_KEY =
+  cleanCredential(import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY) ??
+  cleanCredential(import.meta.env.VITE_SUPABASE_ANON_KEY);
+const credentialsAbsent = !SUPABASE_URL && !SUPABASE_KEY;
+
+let supabaseClient: SupabaseClient | null = null;
+let supabaseConfigurationError: Error | null = null;
+
+if (!credentialsAbsent) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    supabaseConfigurationError = new Error(
+      'Supabase is partially configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY.',
+    );
+  } else {
+    try {
+      const parsedUrl = new URL(SUPABASE_URL);
+      if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('Unsupported URL protocol');
+      supabaseClient = createClient(SUPABASE_URL, SUPABASE_KEY);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : 'Unknown client configuration error';
+      supabaseConfigurationError = new Error(`Invalid Supabase configuration: ${message}`);
+    }
+  }
+}
+
+function getErrorMessage(cause: unknown): string {
+  if (cause instanceof Error) return cause.message;
+  if (isRecord(cause) && isString(cause.message)) return cause.message;
+  return String(cause);
+}
+
+interface RemoteWorkspaceSnapshot extends LocalSnapshot {
+  userId: string;
+  userEmail: string | null;
+  isAnonymousUser: boolean;
+}
+
+let remoteBootstrapPromise: Promise<RemoteWorkspaceSnapshot> | null = null;
+
+function configuredRemoteClient(): SupabaseClient {
+  if (supabaseConfigurationError) throw supabaseConfigurationError;
+  if (!supabaseClient) throw new Error('Supabase client is unavailable');
+  return supabaseClient;
+}
+
+async function loadRemoteWorkspace(): Promise<RemoteWorkspaceSnapshot> {
+  const client = configuredRemoteClient();
+  const {
+    data: { session },
+    error: sessionError,
+  } = await client.auth.getSession();
+  if (sessionError) throw sessionError;
+
+  let activeUser = session?.user ?? null;
+  if (!activeUser) {
+    const { data: authData, error: authError } = await client.auth.signInAnonymously();
+    if (authError) throw authError;
+    activeUser = authData.user;
+  }
+
+  if (!activeUser) {
+    throw new Error('Anonymous authentication returned no user.');
+  }
+
+  const [
+    membersResult,
+    labelsResult,
+    tasksResult,
+    assigneesResult,
+    taskLabelsResult,
+    commentsResult,
+    activitiesResult,
+  ] = await Promise.all([
+    client.from('members').select('*').order('name'),
+    client.from('labels').select('*').order('name'),
+    client.from('tasks').select('*').order('created_at', { ascending: false }),
+    client.from('task_assignees').select('*'),
+    client.from('task_labels').select('*'),
+    client.from('comments').select('*').order('created_at'),
+    client.from('activities').select('*').order('created_at', { ascending: false }),
+  ]);
+
+  const firstError = [
+    membersResult.error,
+    labelsResult.error,
+    tasksResult.error,
+    assigneesResult.error,
+    taskLabelsResult.error,
+    commentsResult.error,
+    activitiesResult.error,
+  ].find(Boolean);
+  if (firstError) throw firstError;
+
+  const assigneesByTask = new Map<string, string[]>();
+  for (const relation of (assigneesResult.data ?? []) as TaskAssigneeRow[]) {
+    assigneesByTask.set(relation.task_id, [
+      ...(assigneesByTask.get(relation.task_id) ?? []),
+      relation.member_id,
+    ]);
+  }
+
+  const labelsByTask = new Map<string, string[]>();
+  for (const relation of (taskLabelsResult.data ?? []) as TaskLabelRow[]) {
+    labelsByTask.set(relation.task_id, [
+      ...(labelsByTask.get(relation.task_id) ?? []),
+      relation.label_id,
+    ]);
+  }
+
+  return {
+    userId: activeUser.id,
+    userEmail: activeUser.email ?? null,
+    isAnonymousUser: Boolean(activeUser.is_anonymous),
+    members: ((membersResult.data ?? []) as MemberRow[]).map(mapMemberRow),
+    labels: ((labelsResult.data ?? []) as LabelRow[]).map(mapLabelRow),
+    tasks: ((tasksResult.data ?? []) as TaskRow[]).map((row) =>
+      mapTaskRow(row, assigneesByTask.get(row.id), labelsByTask.get(row.id)),
+    ),
+    comments: ((commentsResult.data ?? []) as CommentRow[]).map(mapCommentRow),
+    activities: ((activitiesResult.data ?? []) as ActivityRow[]).map(mapActivityRow),
+  };
+}
+
+function sharedRemoteWorkspaceBootstrap(): Promise<RemoteWorkspaceSnapshot> {
+  if (!remoteBootstrapPromise) {
+    const inFlight = loadRemoteWorkspace();
+    remoteBootstrapPromise = inFlight;
+    const clearIfCurrent = () => {
+      if (remoteBootstrapPromise === inFlight) remoteBootstrapPromise = null;
+    };
+    void inFlight.then(clearIfCurrent, clearIfCurrent);
+  }
+  return remoteBootstrapPromise;
+}
+
+function statusName(status: TaskStatus): string {
+  if (status === 'todo') return 'To Do';
+  if (status === 'in_progress') return 'In Progress';
+  if (status === 'in_review') return 'In Review';
+  return 'Done';
+}
+
+function sameIds(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every((id) => rightSet.has(id));
+}
+
+function createAuditDrafts(
+  current: Task,
+  next: Task,
+  updates: EditableTaskUpdates,
+  members: readonly TeamMember[],
+  labels: readonly TaskLabel[],
+): ActivityDraft[] {
+  const drafts: ActivityDraft[] = [];
+
+  if (current.status !== next.status) {
+    drafts.push({
+      actionType: 'status_change',
+      details: `Moved from ${statusName(current.status)} → ${statusName(next.status)}`,
+    });
+  }
+
+  const previousAssignees = normalizeAssigneeIds(current.assigneeIds ?? current.assigneeId);
+  const nextAssignees = normalizeAssigneeIds(next.assigneeIds ?? next.assigneeId);
+  if (!sameIds(previousAssignees, nextAssignees)) {
+    const names = nextAssignees.map((id) => members.find((member) => member.id === id)?.name ?? 'Unknown');
+    drafts.push({
+      actionType: 'assign',
+      details: names.length ? `Assigned to ${names.join(', ')}` : 'Removed all assignees',
+    });
+  }
+
+  const previousLabels = uniqueIds(current.labels);
+  const nextLabels = uniqueIds(next.labels);
+  if (!sameIds(previousLabels, nextLabels)) {
+    const names = nextLabels.map((id) => labels.find((label) => label.id === id)?.name ?? 'Unknown');
+    drafts.push({
+      actionType: 'label',
+      details: names.length ? `Updated labels: ${names.join(', ')}` : 'Removed all labels',
+    });
+  }
+
+  const editedFields = Object.keys(updates).filter(
+    (field) => !['status', 'assigneeId', 'assigneeIds', 'labels'].includes(field),
+  );
+  if (editedFields.length === 1) {
+    const field = editedFields[0];
+    if (field === 'title') drafts.push({ actionType: 'edit', details: `Renamed task to "${next.title}"` });
+    if (field === 'description') drafts.push({ actionType: 'edit', details: 'Updated description' });
+    if (field === 'priority') {
+      drafts.push({ actionType: 'edit', details: `Changed priority to ${next.priority}` });
+    }
+    if (field === 'dueDate') {
+      drafts.push({
+        actionType: 'edit',
+        details: next.dueDate ? `Set due date to ${next.dueDate}` : 'Removed due date',
+      });
+    }
+  } else if (editedFields.length > 1) {
+    drafts.push({ actionType: 'edit', details: 'Updated task details' });
+  }
+
+  return drafts;
+}
+
+const StorageContext = createContext<WorkspaceStorage | undefined>(undefined);
 
 export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -59,606 +464,832 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [labels, setLabels] = useState<TaskLabel[]>([]);
   const [comments, setComments] = useState<TaskComment[]>([]);
   const [activities, setActivities] = useState<TaskActivity[]>([]);
-  
-  const [isOfflineSandbox, setIsOfflineSandbox] = useState(!supabaseClient);
+  const [isOfflineSandbox, setIsOfflineSandbox] = useState(false);
+  const [availability, setAvailability] = useState<WorkspaceAvailability>('loading');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [userId, setUserId] = useState<string>('sandbox-user-default');
+  const [userId, setUserId] = useState('sandbox-user-default');
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [isAnonymousUser, setIsAnonymousUser] = useState(true);
+  const snapshotRef = useRef<LocalSnapshot>(initialLocalSnapshot());
+  const tasksRef = useRef<Task[]>([]);
+  const taskWriteQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const availabilityRef = useRef<WorkspaceAvailability>(availability);
 
-  // Load database tables either from Supabase cloud or localStorage sandbox
   useEffect(() => {
+    availabilityRef.current = availability;
+  }, [availability]);
+
+  function applySnapshot(snapshot: LocalSnapshot): void {
+    snapshotRef.current = snapshot;
+    tasksRef.current = snapshot.tasks;
+    setTasks(snapshot.tasks);
+    setMembers(snapshot.members);
+    setLabels(snapshot.labels);
+    setComments(snapshot.comments);
+    setActivities(snapshot.activities);
+  }
+
+  function commitTasks(transform: (current: Task[]) => Task[]): void {
+    const nextTasks = transform(tasksRef.current);
+    tasksRef.current = nextTasks;
+    setTasks(nextTasks);
+  }
+
+  function applyRemoteSnapshot(snapshot: RemoteWorkspaceSnapshot): void {
+    setUserId(snapshot.userId);
+    setUserEmail(snapshot.userEmail);
+    setIsAnonymousUser(snapshot.isAnonymousUser);
+    setIsOfflineSandbox(false);
+    setAvailability('cloud-ready');
+    setMembers(snapshot.members);
+    setLabels(snapshot.labels);
+    tasksRef.current = snapshot.tasks;
+    setTasks(snapshot.tasks);
+    setComments(snapshot.comments);
+    setActivities(snapshot.activities);
+  }
+
+  function clearRemoteWorkspace(): void {
+    setUserId('sandbox-user-default');
+    setUserEmail(null);
+    setIsAnonymousUser(true);
+    setIsOfflineSandbox(false);
+    setTasks([]);
+    tasksRef.current = [];
+    setMembers([]);
+    setLabels([]);
+    setComments([]);
+    setActivities([]);
+  }
+
+  async function enqueueTaskWrite<T>(taskId: string, write: () => Promise<T>): Promise<T> {
+    const previous = taskWriteQueuesRef.current.get(taskId) ?? Promise.resolve();
+    const result = previous.then(write);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    taskWriteQueuesRef.current.set(taskId, tail);
+    void tail.then(() => {
+      if (taskWriteQueuesRef.current.get(taskId) === tail) {
+        taskWriteQueuesRef.current.delete(taskId);
+      }
+    });
+    return result;
+  }
+
+  async function runOperation<T>(label: string, operation: () => Promise<T> | T): Promise<T> {
+    setError(null);
+    try {
+      if (availabilityRef.current === 'loading') {
+        throw new Error('Workspace is still loading.');
+      }
+      if (availabilityRef.current === 'cloud-unavailable') {
+        throw new Error('Cloud workspace is unavailable. Retry cloud sync before making changes.');
+      }
+      return await operation();
+    } catch (cause) {
+      const message = getErrorMessage(cause);
+      setError(`${label}: ${message}`);
+      if (cause instanceof Error) throw cause;
+      const failure = new Error(message);
+      if (isRecord(cause)) Object.assign(failure, cause);
+      throw failure;
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+
     const bootstrapWorkspace = async () => {
       setLoading(true);
       setError(null);
+      setAvailability('loading');
 
-      if (supabaseClient) {
-        try {
-          // 1. Guest Account Sign-in (Supabase Anonymous Auth)
-          const { data: authData, error: authError } = await supabaseClient.auth.signInAnonymously();
-          if (authError) throw authError;
-
-          const activeUser = authData.user;
-          if (!activeUser) throw new Error('No user returned from anonymous authentication');
-          
-          setUserId(activeUser.id);
-          setIsOfflineSandbox(false);
-
-          // 2. Load members
-          const { data: dbMembers, error: mError } = await supabaseClient
-            .from('members')
-            .select('*')
-            .order('name');
-          if (mError) throw mError;
-          setMembers(dbMembers || []);
-
-          // 3. Load custom labels
-          const { data: dbLabels, error: lError } = await supabaseClient
-            .from('labels')
-            .select('*')
-            .order('name');
-          if (lError) throw lError;
-          setLabels(dbLabels || []);
-
-          // 4. Load tasks
-          const { data: dbTasks, error: tError } = await supabaseClient
-            .from('tasks')
-            .select('*')
-            .order('created_at', { ascending: false });
-          if (tError) throw tError;
-          setTasks(dbTasks || []);
-
-          // 5. Load comments and activities
-          const { data: dbComments, error: cError } = await supabaseClient
-            .from('comments')
-            .select('*');
-          if (cError) throw cError;
-          setComments(dbComments || []);
-
-          const { data: dbActivities, error: aError } = await supabaseClient
-            .from('activities')
-            .select('*');
-          if (aError) throw aError;
-          setActivities(dbActivities || []);
-
-        } catch (err: any) {
-          console.error('Supabase bootstrap failed, falling back to Local Storage Sandbox:', err.message);
-          setError(`Supabase connection failed: ${err.message}. Sandbox mode activated.`);
-          setIsOfflineSandbox(true);
-          setupLocalStorageSandbox();
-        } finally {
+      if (credentialsAbsent) {
+        if (active) {
+          clearRemoteWorkspace();
+          setAvailability('cloud-unavailable');
+          setError('Supabase credentials are required before the guest workspace can start.');
           setLoading(false);
         }
-      } else {
-        // No keys provided: load sandbox locally immediately.
-        setIsOfflineSandbox(true);
-        setupLocalStorageSandbox();
-        setLoading(false);
+        return;
+      }
+
+      try {
+        const remoteSnapshot = await sharedRemoteWorkspaceBootstrap();
+
+        if (!active) return;
+        applyRemoteSnapshot(remoteSnapshot);
+      } catch (cause) {
+        if (active) {
+          clearRemoteWorkspace();
+          setAvailability('cloud-unavailable');
+          setError(`Supabase workspace failed to load: ${getErrorMessage(cause)}`);
+        }
+      } finally {
+        if (active) setLoading(false);
       }
     };
 
-    bootstrapWorkspace();
+    void bootstrapWorkspace();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const setupLocalStorageSandbox = () => {
-    // Sync with browser localStorage
-    const savedTasks = localStorage.getItem('np_tasks');
-    const savedMembers = localStorage.getItem('np_members');
-    const savedLabels = localStorage.getItem('np_labels');
-    const savedComments = localStorage.getItem('np_comments');
-    const savedActivities = localStorage.getItem('np_activities');
+  const refreshRemoteActivities = async (): Promise<void> => {
+    const { data, error: activityError } = await configuredRemoteClient()
+      .from('activities')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (activityError) throw activityError;
+    setActivities(((data ?? []) as ActivityRow[]).map(mapActivityRow));
+  };
 
-    if (savedTasks && savedMembers && savedLabels) {
-      setTasks(JSON.parse(savedTasks));
-      setMembers(JSON.parse(savedMembers));
-      setLabels(JSON.parse(savedLabels));
-      setComments(savedComments ? JSON.parse(savedComments) : []);
-      setActivities(savedActivities ? JSON.parse(savedActivities) : []);
-    } else {
-      // Seed initial beautiful mock data on first load
-      setTasks(initialTasks);
-      setMembers(initialMembers);
-      setLabels(initialLabels);
-      setComments([]);
-      setActivities([]);
-      
-      localStorage.setItem('np_tasks', JSON.stringify(initialTasks));
-      localStorage.setItem('np_members', JSON.stringify(initialMembers));
-      localStorage.setItem('np_labels', JSON.stringify(initialLabels));
-      localStorage.setItem('np_comments', JSON.stringify([]));
-      localStorage.setItem('np_activities', JSON.stringify([]));
+  const safelyRefreshRemoteActivities = async (): Promise<void> => {
+    try {
+      await refreshRemoteActivities();
+    } catch (cause) {
+      setError(`${ACTIVITY_REFRESH_WARNING_PREFIX} ${getErrorMessage(cause)}`);
     }
   };
 
-  // Keep local storage up-to-date in sandbox mode
-  const syncLocalSandbox = (
-    nextTasks: Task[],
-    nextMembers: TeamMember[],
-    nextLabels: TaskLabel[],
-    nextComments: TaskComment[],
-    nextActivities: TaskActivity[]
-  ) => {
-    if (!isOfflineSandbox) return;
-    localStorage.setItem('np_tasks', JSON.stringify(nextTasks));
-    localStorage.setItem('np_members', JSON.stringify(nextMembers));
-    localStorage.setItem('np_labels', JSON.stringify(nextLabels));
-    localStorage.setItem('np_comments', JSON.stringify(nextComments));
-    localStorage.setItem('np_activities', JSON.stringify(nextActivities));
-  };
+  const makeLocalActivities = (taskId: string, drafts: readonly ActivityDraft[]): TaskActivity[] =>
+    drafts.map((draft) => ({
+      id: makeLocalId('act'),
+      taskId,
+      actionType: draft.actionType,
+      details: capActivityDetails(draft.details),
+      userId,
+      createdAt: new Date().toISOString(),
+    }));
 
-  // --- Core CRUD Operations ---
-
-  // Create Task
-  const addTask = async (
-    title: string,
+  const addTask: WorkspaceStorage['addTask'] = async (
+    title,
     description = '',
-    priority: Task['priority'] = 'normal',
+    priority = 'normal',
     dueDate = '',
-    assigneeId: string | null = null,
-    labelIds: string[] = []
-  ) => {
-    const rawNewTask = {
-      title,
-      description,
-      status: 'todo' as TaskStatus,
-      priority,
-      due_date: dueDate || null,
-      assignee_id: assigneeId || null,
-      labels: labelIds,
-      user_id: userId
-    };
+    requestedAssignees = null,
+    requestedLabels = [],
+  ) =>
+    runOperation('Unable to create task', async () => {
+      const normalizedTitle = title.trim();
+      if (!normalizedTitle) throw new Error('Title is required');
+      if (normalizedTitle.length > MAX_TASK_TITLE_LENGTH) {
+        throw new Error(`Title must be ${MAX_TASK_TITLE_LENGTH} characters or fewer`);
+      }
+      if (description.length > MAX_TASK_DESCRIPTION_LENGTH) {
+        throw new Error(
+          `Description must be ${MAX_TASK_DESCRIPTION_LENGTH.toLocaleString()} characters or fewer`,
+        );
+      }
+      const assigneeIds = normalizeAssigneeIds(requestedAssignees);
+      const labelIds = uniqueIds(requestedLabels);
 
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        const { data, error: tError } = await supabaseClient
-          .from('tasks')
-          .insert([rawNewTask])
-          .select()
-          .single();
-
-        if (tError) throw tError;
-        
-        // Map database naming (snake_case) to client UI model (camelCase)
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
         const mappedTask: Task = {
-          id: data.id,
-          title: data.title,
-          description: data.description,
-          status: data.status,
-          priority: data.priority,
-          dueDate: data.due_date,
-          assigneeId: data.assignee_id,
-          labels: data.labels || [],
-          userId: data.user_id,
-          createdAt: data.created_at
+          id: makeLocalId('t'),
+          title: normalizedTitle,
+          description,
+          status: 'todo',
+          priority,
+          dueDate: dueDate || undefined,
+          assigneeIds,
+          assigneeId: assigneeIds[0] ?? null,
+          labels: labelIds,
+          userId,
+          createdAt: new Date().toISOString(),
         };
-
-        setTasks(prev => [mappedTask, ...prev]);
-
-        // Add "create" activity
-        await logActivity(mappedTask.id, 'create', 'Task was created');
-
-      } catch (err: any) {
-        console.error('Failed to save task to Supabase:', err);
-        setError(err.message);
-      }
-    } else {
-      // Local Sandbox execution
-      const mappedTask: Task = {
-        id: `t-${Math.random().toString(36).substr(2, 9)}`,
-        title,
-        description,
-        status: 'todo',
-        priority,
-        dueDate: dueDate || undefined,
-        assigneeId: assigneeId || null,
-        labels: labelIds,
-        userId,
-        createdAt: new Date().toISOString()
-      };
-
-      const nextTasks = [mappedTask, ...tasks];
-      
-      // Inline log local activity
-      const mockActivity: TaskActivity = {
-        id: `act-${Math.random().toString(36).substr(2, 9)}`,
-        taskId: mappedTask.id,
-        actionType: 'create',
-        details: 'Task was created',
-        createdAt: new Date().toISOString()
-      };
-      const nextActivities = [mockActivity, ...activities];
-
-      setTasks(nextTasks);
-      setActivities(nextActivities);
-      syncLocalSandbox(nextTasks, members, labels, comments, nextActivities);
-    }
-  };
-
-  // Update Task Properties
-  const updateTask = async (taskId: string, updates: Partial<Task>) => {
-    // Build human-readable audit text for the activity timeline
-    const affectedFields = Object.keys(updates);
-    let auditMessage = '';
-
-    if (affectedFields.length === 1) {
-      const field = affectedFields[0];
-      if (field === 'title') auditMessage = `Renamed task to "${updates.title}"`;
-      else if (field === 'description') auditMessage = 'Updated description';
-      else if (field === 'priority') auditMessage = `Changed priority to ${updates.priority}`;
-      else if (field === 'dueDate') auditMessage = updates.dueDate ? `Set due date to ${updates.dueDate}` : 'Removed due date';
-      else if (field === 'assigneeId') {
-        const assignedUser = members.find(m => m.id === updates.assigneeId);
-        auditMessage = assignedUser ? `Assigned task to ${assignedUser.name}` : 'Unassigned task';
-      }
-    } else {
-      auditMessage = 'Updated task details';
-    }
-
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        // Map updates object keys from camelCase back to snake_case for Supabase
-        const dbUpdates: any = {};
-        if (updates.title !== undefined) dbUpdates.title = updates.title;
-        if (updates.description !== undefined) dbUpdates.description = updates.description;
-        if (updates.status !== undefined) dbUpdates.status = updates.status;
-        if (updates.priority !== undefined) dbUpdates.priority = updates.priority;
-        if (updates.dueDate !== undefined) dbUpdates.due_date = updates.dueDate || null;
-        if (updates.assigneeId !== undefined) dbUpdates.assignee_id = updates.assigneeId || null;
-        if (updates.labels !== undefined) dbUpdates.labels = updates.labels;
-
-        const { error: tError } = await supabaseClient
-          .from('tasks')
-          .update(dbUpdates)
-          .eq('id', taskId);
-
-        if (tError) throw tError;
-
-        setTasks(prev => prev.map(t => t.id === taskId ? { ...t, ...updates } : t));
-        if (auditMessage) await logActivity(taskId, 'edit', auditMessage);
-
-      } catch (err: any) {
-        console.error('Failed to update Supabase task:', err);
-        setError(err.message);
-      }
-    } else {
-      // Local Sandbox execution
-      const nextTasks = tasks.map(t => t.id === taskId ? { ...t, ...updates } : t);
-      let nextActivities = activities;
-
-      if (auditMessage) {
-        const mockActivity: TaskActivity = {
-          id: `act-${Math.random().toString(36).substr(2, 9)}`,
-          taskId,
-          actionType: 'edit',
-          details: auditMessage,
-          createdAt: new Date().toISOString()
+        const newActivities = makeLocalActivities(mappedTask.id, [
+          { actionType: 'create', details: 'Task was created' },
+        ]);
+        const snapshot: LocalSnapshot = {
+          ...currentSnapshot,
+          tasks: [mappedTask, ...currentSnapshot.tasks],
+          activities: [...newActivities, ...currentSnapshot.activities],
         };
-        nextActivities = [mockActivity, ...activities];
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return mappedTask;
       }
 
-      setTasks(nextTasks);
-      setActivities(nextActivities);
-      syncLocalSandbox(nextTasks, members, labels, comments, nextActivities);
-    }
-  };
+      const { data, error: taskError } = await configuredRemoteClient()
+        .rpc('create_task_with_relations', {
+          p_title: normalizedTitle,
+          p_description: description,
+          p_priority: priority,
+          p_due_date: dueDate || null,
+          p_assignee_ids: assigneeIds,
+          p_label_ids: labelIds,
+        })
+        .single();
+      if (taskError) throw taskError;
 
-  // Move Task Status (on Drag and Drop)
-  const moveTask = async (taskId: string, destinationStatus: TaskStatus) => {
-    const targetTask = tasks.find(t => t.id === taskId);
-    if (!targetTask) return;
-    if (targetTask.status === destinationStatus) return; // Dropped in the same column, ignore
+      const row = data as TaskRow;
+      const mappedTask = mapTaskRow(row, assigneeIds, labelIds);
+      commitTasks((previous) => [mappedTask, ...previous]);
+      void safelyRefreshRemoteActivities();
+      return mappedTask;
+    });
 
-    // Map computer keys to friendly display text
-    const formatStatusName = (s: TaskStatus) => {
-      if (s === 'todo') return 'To Do';
-      if (s === 'in_progress') return 'In Progress';
-      if (s === 'in_review') return 'In Review';
-      return 'Done';
-    };
+  const updateTask: WorkspaceStorage['updateTask'] = async (taskId, updates) =>
+    runOperation('Unable to update task', () => {
+      const performUpdate = async (): Promise<void> => {
+        const taskSource = isOfflineSandbox ? snapshotRef.current.tasks : tasksRef.current;
+        const current = taskSource.find((task) => task.id === taskId);
+        if (!current) throw new Error('Task was not found');
+        const normalizedUpdates: EditableTaskUpdates = {};
+        if (updates.title !== undefined) {
+          const normalizedTitle = updates.title.trim();
+          if (!normalizedTitle) throw new Error('Title is required');
+          if (normalizedTitle.length > MAX_TASK_TITLE_LENGTH) {
+            throw new Error(`Title must be ${MAX_TASK_TITLE_LENGTH} characters or fewer`);
+          }
+          normalizedUpdates.title = normalizedTitle;
+        }
+        if (updates.description !== undefined) {
+          if (updates.description.length > MAX_TASK_DESCRIPTION_LENGTH) {
+            throw new Error(
+              `Description must be ${MAX_TASK_DESCRIPTION_LENGTH.toLocaleString()} characters or fewer`,
+            );
+          }
+          normalizedUpdates.description = updates.description;
+        }
+        if (updates.status !== undefined) normalizedUpdates.status = updates.status;
+        if (updates.priority !== undefined) normalizedUpdates.priority = updates.priority;
+        if ('dueDate' in updates) {
+          normalizedUpdates.dueDate = updates.dueDate || undefined;
+        }
+        if (updates.assigneeIds !== undefined) {
+          normalizedUpdates.assigneeIds = uniqueIds(updates.assigneeIds);
+        }
+        if (updates.assigneeId !== undefined) normalizedUpdates.assigneeId = updates.assigneeId;
+        if (updates.labels !== undefined) normalizedUpdates.labels = uniqueIds(updates.labels);
 
-    const friendlySource = formatStatusName(targetTask.status);
-    const friendlyDest = formatStatusName(destinationStatus);
-    const movementDetail = `Moved from ${friendlySource} → ${friendlyDest}`;
+        const previousAssignees = normalizeAssigneeIds(current.assigneeIds ?? current.assigneeId);
+        const nextAssignees =
+          normalizedUpdates.assigneeIds !== undefined
+            ? normalizeAssigneeIds(normalizedUpdates.assigneeIds)
+            : normalizedUpdates.assigneeId !== undefined
+              ? normalizeAssigneeIds(normalizedUpdates.assigneeId)
+              : previousAssignees;
+        const previousLabels = uniqueIds(current.labels);
+        const nextLabels =
+          normalizedUpdates.labels !== undefined
+            ? uniqueIds(normalizedUpdates.labels)
+            : previousLabels;
+        const nextTask: Task = {
+          ...current,
+          title: normalizedUpdates.title ?? current.title,
+          description:
+            normalizedUpdates.description !== undefined
+              ? normalizedUpdates.description
+              : current.description,
+          status: normalizedUpdates.status ?? current.status,
+          priority: normalizedUpdates.priority ?? current.priority,
+          dueDate:
+            'dueDate' in normalizedUpdates ? normalizedUpdates.dueDate : current.dueDate,
+          assigneeIds: nextAssignees,
+          assigneeId: nextAssignees[0] ?? null,
+          labels: nextLabels,
+        };
+        const auditMembers = isOfflineSandbox ? snapshotRef.current.members : members;
+        const auditLabels = isOfflineSandbox ? snapshotRef.current.labels : labels;
+        const auditDrafts = createAuditDrafts(
+          current,
+          nextTask,
+          normalizedUpdates,
+          auditMembers,
+          auditLabels,
+        );
 
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        const { error: tError } = await supabaseClient
-          .from('tasks')
-          .update({ status: destinationStatus })
-          .eq('id', taskId);
+        if (isOfflineSandbox) {
+          const currentSnapshot = snapshotRef.current;
+          const newActivities = makeLocalActivities(taskId, auditDrafts);
+          const snapshot: LocalSnapshot = {
+            ...currentSnapshot,
+            tasks: currentSnapshot.tasks.map((task) => (task.id === taskId ? nextTask : task)),
+            activities: [...newActivities, ...currentSnapshot.activities],
+          };
+          persistLocalSnapshot(snapshot);
+          applySnapshot(snapshot);
+          return;
+        }
 
-        if (tError) throw tError;
+        const { data, error: taskError } = await configuredRemoteClient()
+          .rpc('update_task_with_relations', {
+            p_task_id: taskId,
+            p_title: nextTask.title,
+            p_description: nextTask.description ?? '',
+            p_status: nextTask.status,
+            p_priority: nextTask.priority,
+            p_due_date: nextTask.dueDate || null,
+            p_replace_assignees:
+              normalizedUpdates.assigneeIds !== undefined ||
+              normalizedUpdates.assigneeId !== undefined,
+            p_assignee_ids: nextAssignees,
+            p_replace_labels: normalizedUpdates.labels !== undefined,
+            p_label_ids: nextLabels,
+            p_activity_drafts: auditDrafts.map((draft) => ({
+              action_type: draft.actionType,
+              details: capActivityDetails(draft.details),
+            })),
+          })
+          .single();
+        if (taskError) throw taskError;
 
-        setTasks(prev => prev.map(t => t.id === taskId ? { ...t, status: destinationStatus } : t));
-        await logActivity(taskId, 'status_change', movementDetail);
-
-      } catch (err: any) {
-        console.error('Failed to move Supabase task status:', err);
-        setError(err.message);
-      }
-    } else {
-      // Local Sandbox execution
-      const nextTasks = tasks.map(t => t.id === taskId ? { ...t, status: destinationStatus } : t);
-      
-      const mockActivity: TaskActivity = {
-        id: `act-${Math.random().toString(36).substr(2, 9)}`,
-        taskId,
-        actionType: 'status_change',
-        details: movementDetail,
-        createdAt: new Date().toISOString()
+        const mappedTask = mapTaskRow(data as TaskRow, nextAssignees, nextLabels);
+        commitTasks((previous) =>
+          previous.map((task) => (task.id === taskId ? mappedTask : task)),
+        );
+        void safelyRefreshRemoteActivities();
       };
-      const nextActivities = [mockActivity, ...activities];
 
-      setTasks(nextTasks);
-      setActivities(nextActivities);
-      syncLocalSandbox(nextTasks, members, labels, comments, nextActivities);
+      return isOfflineSandbox ? performUpdate() : enqueueTaskWrite(taskId, performUpdate);
+    });
+
+  const moveTask: WorkspaceStorage['moveTask'] = async (taskId, destinationStatus) => {
+    const taskSource = isOfflineSandbox ? snapshotRef.current.tasks : tasksRef.current;
+    const task = taskSource.find((candidate) => candidate.id === taskId);
+    if (!task) {
+      return runOperation('Unable to move task', () => {
+        throw new Error('Task was not found');
+      });
     }
+    await updateTask(taskId, { status: destinationStatus });
   };
 
-  // Delete Task
-  const deleteTask = async (taskId: string) => {
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        const { error: tError } = await supabaseClient
+  const deleteTask: WorkspaceStorage['deleteTask'] = async (taskId) =>
+    runOperation('Unable to delete task', async () => {
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const snapshot: LocalSnapshot = {
+          ...currentSnapshot,
+          tasks: currentSnapshot.tasks.filter((task) => task.id !== taskId),
+          comments: currentSnapshot.comments.filter((comment) => comment.taskId !== taskId),
+          activities: currentSnapshot.activities.filter((activity) => activity.taskId !== taskId),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return;
+      }
+
+      await enqueueTaskWrite(taskId, async () => {
+        const { error: taskError } = await configuredRemoteClient()
           .from('tasks')
           .delete()
-          .eq('id', taskId);
-
-        if (tError) throw tError;
-
-        setTasks(prev => prev.filter(t => t.id !== taskId));
-        setComments(prev => prev.filter(c => c.taskId !== taskId));
-        setActivities(prev => prev.filter(a => a.taskId !== taskId));
-
-      } catch (err: any) {
-        console.error('Failed to delete Supabase task:', err);
-        setError(err.message);
-      }
-    } else {
-      // Local Sandbox execution
-      const nextTasks = tasks.filter(t => t.id !== taskId);
-      const nextComments = comments.filter(c => c.taskId !== taskId);
-      const nextActivities = activities.filter(a => a.taskId !== taskId);
-
-      setTasks(nextTasks);
-      setComments(nextComments);
-      setActivities(nextActivities);
-      syncLocalSandbox(nextTasks, members, labels, nextComments, nextActivities);
-    }
-  };
-
-  // Create Team Member
-  const addMember = async (name: string, avatarColor: string) => {
-    const rawNewMember = {
-      name,
-      avatar_color: avatarColor,
-      user_id: userId
-    };
-
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        const { data, error: mError } = await supabaseClient
-          .from('members')
-          .insert([rawNewMember])
-          .select()
+          .eq('id', taskId)
+          .select('id')
           .single();
+        if (taskError) throw taskError;
+        commitTasks((previous) => previous.filter((task) => task.id !== taskId));
+        setComments((previous) => previous.filter((comment) => comment.taskId !== taskId));
+        setActivities((previous) => previous.filter((activity) => activity.taskId !== taskId));
+      });
+    });
 
-        if (mError) throw mError;
-
-        const mappedMember: TeamMember = {
-          id: data.id,
-          name: data.name,
-          avatarColor: data.avatar_color,
-          createdAt: data.created_at
-        };
-
-        setMembers(prev => [...prev, mappedMember].sort((a, b) => a.name.localeCompare(b.name)));
-
-      } catch (err: any) {
-        console.error('Failed to add Supabase team member:', err);
-        setError(err.message);
+  const addMember: WorkspaceStorage['addMember'] = async (name, avatarColor) =>
+    runOperation('Unable to add team member', async () => {
+      const normalizedName = name.trim();
+      if (!normalizedName) throw new Error('Name is required');
+      if (normalizedName.length > MAX_MEMBER_NAME_LENGTH) {
+        throw new Error(`Name must be ${MAX_MEMBER_NAME_LENGTH} characters or fewer`);
       }
-    } else {
-      // Local Sandbox execution
-      const mappedMember: TeamMember = {
-        id: `m-${Math.random().toString(36).substr(2, 9)}`,
-        name,
-        avatarColor,
-        createdAt: new Date().toISOString()
-      };
-
-      const nextMembers = [...members, mappedMember].sort((a, b) => a.name.localeCompare(b.name));
-      setMembers(nextMembers);
-      syncLocalSandbox(tasks, nextMembers, labels, comments, activities);
-    }
-  };
-
-  // Create Custom Label
-  const addLabel = async (name: string, color: string) => {
-    const rawNewLabel = {
-      name,
-      color,
-      user_id: userId
-    };
-
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        const { data, error: lError } = await supabaseClient
-          .from('labels')
-          .insert([rawNewLabel])
-          .select()
-          .single();
-
-        if (lError) throw lError;
-
-        const mappedLabel: TaskLabel = {
-          id: data.id,
-          name: data.name,
-          color: data.color,
-          createdAt: data.created_at
-        };
-
-        setLabels(prev => [...prev, mappedLabel].sort((a, b) => a.name.localeCompare(b.name)));
-
-      } catch (err: any) {
-        console.error('Failed to add Supabase label:', err);
-        setError(err.message);
+      const memberSource = isOfflineSandbox ? snapshotRef.current.members : members;
+      if (hasName(memberSource, normalizedName)) {
+        throw new Error('A teammate with this name already exists');
       }
-    } else {
-      // Local Sandbox execution
-      const mappedLabel: TaskLabel = {
-        id: `l-${Math.random().toString(36).substr(2, 9)}`,
-        name,
-        color,
-        createdAt: new Date().toISOString()
-      };
+      assertColor(avatarColor, 'Avatar color');
 
-      const nextLabels = [...labels, mappedLabel].sort((a, b) => a.name.localeCompare(b.name));
-      setLabels(nextLabels);
-      syncLocalSandbox(tasks, members, nextLabels, comments, activities);
-    }
-  };
-
-  // Add Card Discussion Comment
-  const addComment = async (taskId: string, memberId: string | null, content: string) => {
-    const rawNewComment = {
-      task_id: taskId,
-      member_id: memberId,
-      content,
-      user_id: userId
-    };
-
-    // Construct audit details
-    const auditDetail = `Commented: "${content.substring(0, 30)}${content.length > 30 ? '...' : ''}"`;
-
-    if (!isOfflineSandbox && supabaseClient) {
-      try {
-        const { data, error: cError } = await supabaseClient
-          .from('comments')
-          .insert([rawNewComment])
-          .select()
-          .single();
-
-        if (cError) throw cError;
-
-        const mappedComment: TaskComment = {
-          id: data.id,
-          taskId: data.task_id,
-          memberId: data.member_id,
-          content: data.content,
-          createdAt: data.created_at
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const member: TeamMember = {
+          id: makeLocalId('m'),
+          name: normalizedName,
+          avatarColor,
+          userId,
+          createdAt: new Date().toISOString(),
         };
-
-        setComments(prev => [...prev, mappedComment]);
-        await logActivity(taskId, 'comment', auditDetail);
-
-      } catch (err: any) {
-        console.error('Failed to post Supabase comment:', err);
-        setError(err.message);
+        const snapshot = {
+          ...currentSnapshot,
+          members: [...currentSnapshot.members, member].sort((left, right) =>
+            left.name.localeCompare(right.name),
+          ),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return member;
       }
-    } else {
-      // Local Sandbox execution
-      const mappedComment: TaskComment = {
-        id: `c-${Math.random().toString(36).substr(2, 9)}`,
-        taskId,
-        memberId,
-        content,
-        createdAt: new Date().toISOString()
-      };
 
-      const nextComments = [...comments, mappedComment];
-      
-      const mockActivity: TaskActivity = {
-        id: `act-${Math.random().toString(36).substr(2, 9)}`,
-        taskId,
-        actionType: 'comment',
-        details: auditDetail,
-        createdAt: new Date().toISOString()
-      };
-      const nextActivities = [mockActivity, ...activities];
-
-      setComments(nextComments);
-      setActivities(nextActivities);
-      syncLocalSandbox(tasks, members, labels, nextComments, nextActivities);
-    }
-  };
-
-  // Append Activity Logs (helper)
-  const logActivity = async (taskId: string, actionType: TaskActivity['actionType'], details: string) => {
-    if (!supabaseClient || isOfflineSandbox) return;
-    try {
-      const { data, error: aError } = await supabaseClient
-        .from('activities')
-        .insert([{ task_id: taskId, action_type: actionType, details, user_id: userId }])
-        .select()
+      const { data, error: memberError } = await configuredRemoteClient()
+        .from('members')
+        .insert([{ name: normalizedName, avatar_color: avatarColor, user_id: userId }])
+        .select('*')
         .single();
+      if (memberError) throw memberError;
+      const member = mapMemberRow(data as MemberRow);
+      setMembers((previous) =>
+        [...previous, member].sort((left, right) => left.name.localeCompare(right.name)),
+      );
+      return member;
+    });
 
-      if (aError) throw aError;
+  const updateMember: WorkspaceStorage['updateMember'] = async (memberId, updates) =>
+    runOperation('Unable to update team member', async () => {
+      const memberSource = isOfflineSandbox ? snapshotRef.current.members : members;
+      const current = memberSource.find((member) => member.id === memberId);
+      if (!current) throw new Error('Team member was not found');
+      const nextMember = {
+        ...current,
+        ...(updates.name !== undefined ? { name: updates.name.trim() } : {}),
+        ...(updates.avatarColor !== undefined ? { avatarColor: updates.avatarColor } : {}),
+      };
+      if (!nextMember.name) throw new Error('Name is required');
+      if (nextMember.name.length > MAX_MEMBER_NAME_LENGTH) {
+        throw new Error(`Name must be ${MAX_MEMBER_NAME_LENGTH} characters or fewer`);
+      }
+      if (hasName(memberSource, nextMember.name, memberId)) {
+        throw new Error('A teammate with this name already exists');
+      }
+      assertColor(nextMember.avatarColor, 'Avatar color');
 
-      const mappedActivity: TaskActivity = {
-        id: data.id,
-        taskId: data.task_id,
-        actionType: data.action_type,
-        details: data.details,
-        createdAt: data.created_at
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const snapshot = {
+          ...currentSnapshot,
+          members: currentSnapshot.members
+            .map((member) => (member.id === memberId ? nextMember : member))
+            .sort((left, right) => left.name.localeCompare(right.name)),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return;
+      }
+
+      const dbUpdates: Record<string, string> = {};
+      if (updates.name !== undefined) dbUpdates.name = nextMember.name;
+      if (updates.avatarColor !== undefined) dbUpdates.avatar_color = nextMember.avatarColor;
+      if (!Object.keys(dbUpdates).length) return;
+      const { error: memberError } = await configuredRemoteClient()
+        .from('members')
+        .update(dbUpdates)
+        .eq('id', memberId)
+        .select('id')
+        .single();
+      if (memberError) throw memberError;
+      setMembers((previous) =>
+        previous
+          .map((member) => (member.id === memberId ? nextMember : member))
+          .sort((left, right) => left.name.localeCompare(right.name)),
+      );
+    });
+
+  const deleteMember: WorkspaceStorage['deleteMember'] = async (memberId) =>
+    runOperation('Unable to delete team member', async () => {
+      const removeMemberFromTask = (task: Task): Task => {
+        const remaining = normalizeAssigneeIds(task.assigneeIds ?? task.assigneeId).filter(
+          (id) => id !== memberId,
+        );
+        return { ...task, assigneeIds: remaining, assigneeId: remaining[0] ?? null };
       };
 
-      setActivities(prev => [mappedActivity, ...prev]);
-    } catch (err) {
-      console.warn('Silent activity log insert failure:', err);
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const snapshot = {
+          ...currentSnapshot,
+          tasks: currentSnapshot.tasks.map(removeMemberFromTask),
+          members: currentSnapshot.members.filter((member) => member.id !== memberId),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return;
+      }
+
+      const { error: memberError } = await configuredRemoteClient()
+        .from('members')
+        .delete()
+        .eq('id', memberId)
+        .select('id')
+        .single();
+      if (memberError) throw memberError;
+      setMembers((previous) => previous.filter((member) => member.id !== memberId));
+      commitTasks((previous) => previous.map(removeMemberFromTask));
+    });
+
+  const addLabel: WorkspaceStorage['addLabel'] = async (name, color) =>
+    runOperation('Unable to add label', async () => {
+      const normalizedName = name.trim();
+      if (!normalizedName) throw new Error('Label name is required');
+      if (normalizedName.length > MAX_LABEL_NAME_LENGTH) {
+        throw new Error(`Label name must be ${MAX_LABEL_NAME_LENGTH} characters or fewer`);
+      }
+      const labelSource = isOfflineSandbox ? snapshotRef.current.labels : labels;
+      if (hasName(labelSource, normalizedName)) {
+        throw new Error('A label with this name already exists');
+      }
+      assertColor(color, 'Label color');
+
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const label: TaskLabel = {
+          id: makeLocalId('l'),
+          name: normalizedName,
+          color,
+          userId,
+          createdAt: new Date().toISOString(),
+        };
+        const snapshot = {
+          ...currentSnapshot,
+          labels: [...currentSnapshot.labels, label].sort((left, right) =>
+            left.name.localeCompare(right.name),
+          ),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return label;
+      }
+
+      const { data, error: labelError } = await configuredRemoteClient()
+        .from('labels')
+        .insert([{ name: normalizedName, color, user_id: userId }])
+        .select('*')
+        .single();
+      if (labelError) throw labelError;
+      const label = mapLabelRow(data as LabelRow);
+      setLabels((previous) =>
+        [...previous, label].sort((left, right) => left.name.localeCompare(right.name)),
+      );
+      return label;
+    });
+
+  const updateLabel: WorkspaceStorage['updateLabel'] = async (labelId, updates) =>
+    runOperation('Unable to update label', async () => {
+      const labelSource = isOfflineSandbox ? snapshotRef.current.labels : labels;
+      const current = labelSource.find((label) => label.id === labelId);
+      if (!current) throw new Error('Label was not found');
+      const nextLabel = {
+        ...current,
+        ...(updates.name !== undefined ? { name: updates.name.trim() } : {}),
+        ...(updates.color !== undefined ? { color: updates.color } : {}),
+      };
+      if (!nextLabel.name) throw new Error('Label name is required');
+      if (nextLabel.name.length > MAX_LABEL_NAME_LENGTH) {
+        throw new Error(`Label name must be ${MAX_LABEL_NAME_LENGTH} characters or fewer`);
+      }
+      if (hasName(labelSource, nextLabel.name, labelId)) {
+        throw new Error('A label with this name already exists');
+      }
+      assertColor(nextLabel.color, 'Label color');
+
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const snapshot = {
+          ...currentSnapshot,
+          labels: currentSnapshot.labels
+            .map((label) => (label.id === labelId ? nextLabel : label))
+            .sort((left, right) => left.name.localeCompare(right.name)),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return;
+      }
+
+      const dbUpdates: Record<string, string> = {};
+      if (updates.name !== undefined) dbUpdates.name = nextLabel.name;
+      if (updates.color !== undefined) dbUpdates.color = nextLabel.color;
+      if (!Object.keys(dbUpdates).length) return;
+      const { error: labelError } = await configuredRemoteClient()
+        .from('labels')
+        .update(dbUpdates)
+        .eq('id', labelId)
+        .select('id')
+        .single();
+      if (labelError) throw labelError;
+      setLabels((previous) =>
+        previous
+          .map((label) => (label.id === labelId ? nextLabel : label))
+          .sort((left, right) => left.name.localeCompare(right.name)),
+      );
+    });
+
+  const deleteLabel: WorkspaceStorage['deleteLabel'] = async (labelId) =>
+    runOperation('Unable to delete label', async () => {
+      const removeLabelFromTask = (task: Task): Task => ({
+        ...task,
+        labels: uniqueIds(task.labels).filter((id) => id !== labelId),
+      });
+
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const snapshot = {
+          ...currentSnapshot,
+          tasks: currentSnapshot.tasks.map(removeLabelFromTask),
+          labels: currentSnapshot.labels.filter((label) => label.id !== labelId),
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return;
+      }
+
+      const { error: labelError } = await configuredRemoteClient()
+        .from('labels')
+        .delete()
+        .eq('id', labelId)
+        .select('id')
+        .single();
+      if (labelError) throw labelError;
+      setLabels((previous) => previous.filter((label) => label.id !== labelId));
+      commitTasks((previous) => previous.map(removeLabelFromTask));
+    });
+
+  const addComment: WorkspaceStorage['addComment'] = async (taskId, memberId, content) =>
+    runOperation('Unable to add comment', async () => {
+      const normalizedContent = content.trim();
+      if (!normalizedContent) throw new Error('Comment cannot be empty');
+      if (normalizedContent.length > MAX_COMMENT_LENGTH) {
+        throw new Error(`Comment must be ${MAX_COMMENT_LENGTH.toLocaleString()} characters or fewer`);
+      }
+      const auditDraft: ActivityDraft = {
+        actionType: 'comment',
+        details: `Commented: "${normalizedContent.slice(0, 30)}${normalizedContent.length > 30 ? '...' : ''}"`,
+      };
+
+      if (isOfflineSandbox) {
+        const currentSnapshot = snapshotRef.current;
+        const comment: TaskComment = {
+          id: makeLocalId('c'),
+          taskId,
+          memberId,
+          content: normalizedContent,
+          userId,
+          createdAt: new Date().toISOString(),
+        };
+        const newActivities = makeLocalActivities(taskId, [auditDraft]);
+        const snapshot = {
+          ...currentSnapshot,
+          comments: [...currentSnapshot.comments, comment],
+          activities: [...newActivities, ...currentSnapshot.activities],
+        };
+        persistLocalSnapshot(snapshot);
+        applySnapshot(snapshot);
+        return comment;
+      }
+
+      const { data, error: commentError } = await configuredRemoteClient()
+        .rpc('add_comment_with_activity', {
+          p_task_id: taskId,
+          p_member_id: memberId,
+          p_content: normalizedContent,
+        })
+        .single();
+      if (commentError) throw commentError;
+      const comment = mapCommentRow(data as CommentRow);
+      setComments((previous) => [...previous, comment]);
+      void safelyRefreshRemoteActivities();
+      return comment;
+    });
+
+  const getCommentsForTask = (taskId: string): TaskComment[] =>
+    comments
+      .filter((comment) => comment.taskId === taskId)
+      .sort(
+        (left, right) =>
+          new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime(),
+      );
+
+  const getActivitiesForTask = (taskId: string): TaskActivity[] =>
+    activities
+      .filter((activity) => activity.taskId === taskId)
+      .sort(
+        (left, right) =>
+          new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
+      );
+
+  const resetSandbox = (): void => {
+    if (!isOfflineSandbox) return;
+    try {
+      localStorage.removeItem(LOCAL_SNAPSHOT_KEY);
+      Object.values(LEGACY_LOCAL_KEYS).forEach((key) => localStorage.removeItem(key));
+      const snapshot = initialLocalSnapshot();
+      persistLocalSnapshot(snapshot);
+      applySnapshot(snapshot);
+      setError(null);
+    } catch (cause) {
+      const failure = new Error(`Unable to reset local workspace: ${getErrorMessage(cause)}`);
+      setError(failure.message);
+      throw failure;
     }
   };
 
-  // Filter lists specifically for task detail view
-  const getCommentsForTask = (taskId: string) => {
-    return comments
-      .filter(c => c.taskId === taskId)
-      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()); // oldest first for chron thread
+  const reloadRemoteWorkspace = async (): Promise<void> => {
+    remoteBootstrapPromise = null;
+    const remoteSnapshot = await sharedRemoteWorkspaceBootstrap();
+    applyRemoteSnapshot(remoteSnapshot);
   };
 
-  const getActivitiesForTask = (taskId: string) => {
-    return activities
-      .filter(a => a.taskId === taskId)
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()); // newest first for timeline
+  const signIn: WorkspaceStorage['signIn'] = async (email, password) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { error: authError } = await configuredRemoteClient().auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (authError) throw authError;
+      await reloadRemoteWorkspace();
+    } catch (cause) {
+      setError(`Unable to sign in: ${getErrorMessage(cause)}`);
+      if (cause instanceof Error) throw cause;
+      throw new Error(getErrorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
   };
 
-  // Reset sandbox back to default initial values
-  const resetSandbox = () => {
-    if (!isOfflineSandbox) return;
-    localStorage.removeItem('np_tasks');
-    localStorage.removeItem('np_members');
-    localStorage.removeItem('np_labels');
-    localStorage.removeItem('np_comments');
-    localStorage.removeItem('np_activities');
-    setupLocalStorageSandbox();
+  const signUp: WorkspaceStorage['signUp'] = async (email, password) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { data, error: authError } = await configuredRemoteClient().auth.signUp({
+        email: email.trim(),
+        password,
+      });
+      if (authError) throw authError;
+      if (!data.session) {
+        throw new Error('Account created. Check your email to confirm it, then sign in.');
+      }
+      await reloadRemoteWorkspace();
+    } catch (cause) {
+      setError(`Unable to create account: ${getErrorMessage(cause)}`);
+      if (cause instanceof Error) throw cause;
+      throw new Error(getErrorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const signOut: WorkspaceStorage['signOut'] = async () => {
+    if (isOfflineSandbox) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const { error: authError } = await configuredRemoteClient().auth.signOut();
+      if (authError) throw authError;
+      await reloadRemoteWorkspace();
+    } catch (cause) {
+      setError(`Unable to sign out: ${getErrorMessage(cause)}`);
+      if (cause instanceof Error) throw cause;
+      throw new Error(getErrorMessage(cause));
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
-    <StorageContext.Provider value={{
-      tasks,
-      members,
-      labels,
-      comments,
-      activities,
-      isOfflineSandbox,
-      loading,
-      error,
-      addTask,
-      updateTask,
-      deleteTask,
-      moveTask,
-      addMember,
-      addLabel,
-      addComment,
-      getCommentsForTask,
-      getActivitiesForTask,
-      resetSandbox
-    }}>
+    <StorageContext.Provider
+      value={{
+        tasks,
+        members,
+        labels,
+        comments,
+        activities,
+        isOfflineSandbox,
+        availability,
+        userEmail,
+        isAnonymousUser,
+        loading,
+        error,
+        addTask,
+        updateTask,
+        deleteTask,
+        moveTask,
+        addMember,
+        updateMember,
+        deleteMember,
+        addLabel,
+        updateLabel,
+        deleteLabel,
+        addComment,
+        getCommentsForTask,
+        getActivitiesForTask,
+        clearError: () => setError(null),
+        signIn,
+        signUp,
+        signOut,
+        resetSandbox,
+      }}
+    >
       {children}
     </StorageContext.Provider>
   );
 };
 
-export const useWorkspace = () => {
+// The provider and its hook intentionally share this module as one public API.
+// oxlint-disable-next-line react/only-export-components
+export const useWorkspace = (): WorkspaceStorage => {
   const context = useContext(StorageContext);
   if (context === undefined) {
     throw new Error('useWorkspace must be used within a StorageProvider');

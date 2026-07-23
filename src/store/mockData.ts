@@ -1,4 +1,5 @@
 import type { TeamMember, TaskLabel, Task } from '../types';
+import { toLocalDateKey } from '../utils/date';
 
 export const initialMembers: TeamMember[] = [
   { id: 'm-1', name: 'Alex Rivera', avatarColor: '#3b82f6' }, // Blue
@@ -22,7 +23,7 @@ export const initialTasks: Task[] = [
     description: 'During character idle animations, the right shoulder vertex collapses when holding a heavy weapon. Needs proper weight re-painting in Blender and engine export verification.',
     status: 'todo',
     priority: 'high',
-    dueDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0], // Tomorrow
+    dueDate: toLocalDateKey(new Date(Date.now() + 24 * 60 * 60 * 1000)), // Tomorrow
     assigneeId: 'm-1',
     labels: ['l-1', 'l-4'],
     createdAt: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString()
@@ -33,7 +34,7 @@ export const initialTasks: Task[] = [
     description: 'Create a room discovery server connection, handle guest lobby listings, and write fallback STUN/TURN connection protocol logic for NAT bypass.',
     status: 'in_progress',
     priority: 'high',
-    dueDate: new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+    dueDate: toLocalDateKey(new Date(Date.now() + 4 * 24 * 60 * 60 * 1000)),
     assigneeId: 'm-3',
     labels: ['l-2', 'l-3'],
     createdAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString()
@@ -44,7 +45,7 @@ export const initialTasks: Task[] = [
     description: 'Profile GPU memory allocation during fireball explosion cascades. Reduce max particle count and implement texture atlas atlasing to merge batch draw calls into a single state change.',
     status: 'in_review',
     priority: 'normal',
-    dueDate: new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+    dueDate: toLocalDateKey(new Date(Date.now() + 10 * 24 * 60 * 60 * 1000)),
     assigneeId: 'm-4',
     labels: ['l-5'],
     createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
@@ -55,7 +56,7 @@ export const initialTasks: Task[] = [
     description: 'Write specifications on how inventory item states are saved, synchronized with database JSON logs, and how item slot upgrades scale visually across multiple UI aspect ratios.',
     status: 'done',
     priority: 'low',
-    dueDate: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0], // Overdue but marked done (should be styled as complete)
+    dueDate: toLocalDateKey(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000)), // Overdue but marked done (should be styled as complete)
     assigneeId: 'm-2',
     labels: ['l-2'],
     createdAt: new Date(Date.now() - 12 * 24 * 60 * 60 * 1000).toISOString()
@@ -66,7 +67,7 @@ export const initialTasks: Task[] = [
     description: 'Create high-fidelity wireframes in Figma featuring glassmorphic level cards, neon retro borders, and interactive level completion statistics.',
     status: 'todo',
     priority: 'normal',
-    dueDate: new Date(Date.now() + 6 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+    dueDate: toLocalDateKey(new Date(Date.now() + 6 * 24 * 60 * 60 * 1000)),
     assigneeId: 'm-2',
     labels: ['l-4'],
     createdAt: new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString()

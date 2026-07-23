@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local Codex/Supabase agent guidance
+.agents/
+skills-lock.json
